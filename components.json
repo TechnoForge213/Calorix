@@ -1,20 +1,200 @@
-{
-  "$schema": "https://ui.shadcn.com/schema.json",
-  "style": "default",
-  "rsc": false,
-  "tsx": true,
-  "tailwind": {
-    "config": "tailwind.config.ts",
-    "css": "src/index.css",
-    "baseColor": "slate",
-    "cssVariables": true,
-    "prefix": ""
-  },
-  "aliases": {
-    "components": "@/components",
-    "utils": "@/lib/utils",
-    "ui": "@/components/ui",
-    "lib": "@/lib",
-    "hooks": "@/hooks"
-  }
+import { create } from "zustand";
+import { supabase } from "@/integrations/supabase/client";
+
+interface FoodItem {
+  id: string;
+  name: string;
+  brand?: string;
+  category?: string;
+  cuisine?: string;
+  serving_size: number;
+  serving_unit: string;
+  calories_per_serving: number;
+  protein_g: number;
+  carbs_g: number;
+  fats_g: number;
+  fiber_g?: number;
+  barcode?: string;
+  source?: string;
+  is_custom?: boolean;
 }
+
+interface FoodLog {
+  id: string;
+  food_name: string;
+  meal_type: string;
+  servings: number;
+  serving_size: number;
+  serving_unit: string;
+  calories: number;
+  protein_g: number;
+  carbs_g: number;
+  fats_g: number;
+  logged_at: string;
+  source: string;
+}
+
+interface FoodState {
+  searchResults: FoodItem[];
+  recentFoods: FoodLog[];
+  favorites: FoodItem[];
+  todayLogs: FoodLog[];
+  searchLoading: boolean;
+
+  searchFoods: (query: string) => Promise<void>;
+  logFood: (food: FoodItem, servings: number, mealType: string) => Promise<void>;
+  fetchTodayLogs: () => Promise<void>;
+  fetchRecentFoods: () => Promise<void>;
+  fetchFavorites: () => Promise<void>;
+  toggleFavorite: (food: FoodItem) => Promise<void>;
+  deleteLog: (logId: string) => Promise<void>;
+}
+
+export const useFoodStore = create<FoodState>((set, get) => ({
+  searchResults: [],
+  recentFoods: [],
+  favorites: [],
+  todayLogs: [],
+  searchLoading: false,
+
+  searchFoods: async (query: string) => {
+    if (!query.trim()) {
+      set({ searchResults: [] });
+      return;
+    }
+    set({ searchLoading: true });
+    try {
+      // Search global foods
+      const { data: foods } = await supabase
+        .from("foods")
+        .select("*")
+        .ilike("name", `%${query}%`)
+        .limit(20);
+
+      // Search custom foods
+      const { data: customFoods } = await supabase
+        .from("custom_foods")
+        .select("*")
+        .ilike("name", `%${query}%`)
+        .limit(10);
+
+      const results: FoodItem[] = [
+        ...(foods || []).map((f) => ({ ...f, is_custom: false })),
+        ...(customFoods || []).map((f) => ({
+          ...f,
+          calories_per_serving: f.calories_per_serving,
+          is_custom: true,
+        })),
+      ];
+
+      set({ searchResults: results });
+    } finally {
+      set({ searchLoading: false });
+    }
+  },
+
+  logFood: async (food: FoodItem, servings: number, mealType: string) => {
+    const { data: { user } } = await supabase.auth.getUser();
+    if (!user) return;
+
+    const logEntry = {
+      user_id: user.id,
+      food_id: food.is_custom ? null : food.id,
+      custom_food_id: food.is_custom ? food.id : null,
+      food_name: food.name,
+      meal_type: mealType,
+      servings,
+      serving_size: food.serving_size,
+      serving_unit: food.serving_unit,
+      calories: Math.round(food.calories_per_serving * servings),
+      protein_g: Math.round(food.protein_g * servings),
+      carbs_g: Math.round(food.carbs_g * servings),
+      fats_g: Math.round(food.fats_g * servings),
+      source: "manual",
+    };
+
+    const { error } = await supabase.from("food_logs").insert(logEntry);
+    if (error) throw error;
+
+    await get().fetchTodayLogs();
+  },
+
+  fetchTodayLogs: async () => {
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+
+    const { data } = await supabase
+      .from("food_logs")
+      .select("*")
+      .gte("logged_at", today.toISOString())
+      .order("logged_at", { ascending: false });
+
+    set({ todayLogs: (data || []) as FoodLog[] });
+  },
+
+  fetchRecentFoods: async () => {
+    const { data } = await supabase
+      .from("food_logs")
+      .select("*")
+      .order("logged_at", { ascending: false })
+      .limit(10);
+
+    set({ recentFoods: (data || []) as FoodLog[] });
+  },
+
+  fetchFavorites: async () => {
+    const { data } = await supabase
+      .from("favorite_foods")
+      .select("*, foods(*), custom_foods(*)")
+      .order("created_at", { ascending: false });
+
+    const favs: FoodItem[] = (data || []).map((f: any) => {
+      const food = f.foods || f.custom_foods;
+      return {
+        id: food?.id || f.id,
+        name: f.food_name,
+        serving_size: food?.serving_size || 100,
+        serving_unit: food?.serving_unit || "g",
+        calories_per_serving: food?.calories_per_serving || 0,
+        protein_g: food?.protein_g || 0,
+        carbs_g: food?.carbs_g || 0,
+        fats_g: food?.fats_g || 0,
+        is_custom: !!f.custom_food_id,
+      };
+    });
+
+    set({ favorites: favs });
+  },
+
+  toggleFavorite: async (food: FoodItem) => {
+    const { data: { user } } = await supabase.auth.getUser();
+    if (!user) return;
+
+    const column = food.is_custom ? "custom_food_id" : "food_id";
+
+    // Check if already favorited
+    const { data: existing } = await supabase
+      .from("favorite_foods")
+      .select("id")
+      .eq("user_id", user.id)
+      .eq(column, food.id)
+      .maybeSingle();
+
+    if (existing) {
+      await supabase.from("favorite_foods").delete().eq("id", existing.id);
+    } else {
+      await supabase.from("favorite_foods").insert({
+        user_id: user.id,
+        [column]: food.id,
+        food_name: food.name,
+      });
+    }
+
+    await get().fetchFavorites();
+  },
+
+  deleteLog: async (logId: string) => {
+    await supabase.from("food_logs").delete().eq("id", logId);
+    await get().fetchTodayLogs();
+  },
+}));
